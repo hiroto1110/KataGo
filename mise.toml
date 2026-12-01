@@ -29,3 +29,7 @@ run = "uv run --no-sync python -u python/d4_equiv/eval_model.py"
 [tasks.prepare-val]
 description = "Inspect .npz shards and sample a fixed validation .npz"
 run = "uv run --no-sync python -u python/d4_equiv/prepare_val_npz.py"
+
+[tasks.export-ckpt]
+description = "Export a saved D4 checkpoint (.pt) to KataGo v17 .bin"
+run = "uv run --no-sync python -u python/d4_equiv/export_ckpt.py"

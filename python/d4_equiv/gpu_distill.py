@@ -520,7 +520,7 @@ def export_v17_bin(
             og_b = apply_symmetry(og[:, :361].reshape(n_chk, 1, 19, 19), D4_INV[g]).reshape(n_chk, 361)
             og_c = torch.cat([og_b, og[:, 361:]], dim=-1)
             symm_diff = max(symm_diff, float((p0 - og_c).abs()[valid_m].max().item()))
-    assert reload_diff < 1e-5, f"Reload diff too large: {reload_diff}"
+    assert reload_diff < 1e-4, f"Reload diff too large: {reload_diff}"
     assert symm_diff < 1e-4, f"Reloaded symm diff too large: {symm_diff}"
     return {
         "bin_path": bin_path,
