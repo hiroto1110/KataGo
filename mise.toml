@@ -1,0 +1,31 @@
+[tools]
+python = "3.13"
+uv = "latest"
+
+[tasks.setup-cu130]
+description = "Sync Python environment for RTX 5090 / CUDA 13.0"
+run = "uv sync --extra cu130"
+
+[tasks.setup-cu124]
+description = "Sync Python environment for RTX 4090 / CUDA 12.4"
+run = "uv sync --extra cu124"
+
+[tasks.test-cpu]
+description = "Run D4 equivariance unit tests on CPU"
+run = "uv run --no-sync pytest -c pytest.ini python/d4_equiv/test_d4_equiv.py"
+
+[tasks.check-gpu]
+description = "Run GPU BF16 D4 symmetry and gradient sanity check"
+run = "uv run --no-sync python -u python/d4_equiv/gpu_distill.py --cond inherit_Hybrid_t4m2f8_q4r8 --train-data python/testdata/benchmark_data_1024.npz --max-val 16 --device cuda --bf16 --sanity-only --out-dir /tmp/katago_d4_sanity"
+
+[tasks.distill]
+description = "Run GPU distillation training for D4-equivariant KataGo tf2-b10c384"
+run = "uv run --no-sync python -u python/d4_equiv/gpu_distill.py"
+
+[tasks.eval]
+description = "Evaluate a KataGo .bin/.bin.gz/.pt model on .npz positions"
+run = "uv run --no-sync python -u python/d4_equiv/eval_model.py"
+
+[tasks.prepare-val]
+description = "Inspect .npz shards and sample a fixed validation .npz"
+run = "uv run --no-sync python -u python/d4_equiv/prepare_val_npz.py"

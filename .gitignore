@@ -92,3 +92,7 @@ cpp/build.ninja
 cpp/KataGoSwift.*
 cpp/include/KataGoSwift/KataGoSwift-swift.h
 cpp/external/katagocoreml/proto/
+
+# D4 equivariance workspace & uv virtualenv
+.venv/
+d4_work/
