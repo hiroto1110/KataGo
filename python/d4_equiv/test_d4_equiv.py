@@ -233,3 +233,88 @@ def test_bin_gz_reverse_loader_exists_and_valid() -> None:
         out = m(x_sp, x_gl)[0]
     for t in out:
         assert torch.isfinite(t).all()
+
+
+def test_native_adjoint_matches_functional_call() -> None:
+    torch.manual_seed(77)
+    cfg = dict(modelconfigs.config_of_name["b10c384h6nbttflrs-fson-silu-rsnh"])
+    arch = D4ArchSpec.make_tf2_b10c384(
+        n_reg8_trunk=4,
+        n_reg8_mid=2,
+        n_reg8_ffn=8,
+        attn_head_specs=[["A1_q4r8"] * 6 for _ in range(20)],
+        a1_head_v_a1_channels=16,
+    )
+    d4_model = D4EquivariantKataGoModel(cfg, arch, pos_len=19)
+    d4_model.base_model.use_flex_attention = False
+    with torch.no_grad():
+        for p in d4_model.all_trainable_parameters():
+            if p.numel() > 0:
+                p.add_(torch.randn_like(p) * 0.05)
+
+    x_sp = torch.zeros(2, 22, 19, 19)
+    x_sp[:, 0] = 1.0
+    x_sp[:, 1] = (torch.rand(2, 19, 19) > 0.7).float()
+    x_gl = torch.randn(2, 19) * 0.2
+
+    # Path 1: functional_call backward
+    d4_model.train()
+    params = d4_model.all_trainable_parameters()
+    for p in params:
+        p.grad = None
+    out_fc = d4_model(x_sp, x_gl)[0]
+    loss_fc = sum(t.square().mean() for t in out_fc)
+    loss_fc.backward()
+    grads_fc = [p.grad.detach().clone() for p in params]
+
+    # Path 2: native sync -> base_model backward -> pull_grads_from_base_model
+    for p in params:
+        p.grad = None
+    d4_model.set_native_grad_flags(train_constrained=True, train_unconstrained=True)
+    d4_model.sync_into_base_model()
+    out_nat = d4_model.base_model(x_sp, x_gl)[0]
+    loss_nat = sum(t.square().mean() for t in out_nat)
+    loss_nat.backward()
+    d4_model.pull_grads_from_base_model(zero_base_grads=True)
+
+    max_grad_diff = 0.0
+    for p, g_fc in zip(params, grads_fc):
+        assert p.grad is not None
+        diff = float((p.grad - g_fc).abs().max().item())
+        max_grad_diff = max(max_grad_diff, diff)
+        assert diff < 1e-5, f"Native adjoint grad diff too large: {diff}"
+
+    # Verify optimizer step + sync preserves D4 equivariance
+    opt = torch.optim.AdamW(params, lr=1e-3)
+    opt.step()
+    d4_model.sync_into_base_model()
+    _assert_model_d4_equivariant(d4_model.base_model, board_size=19, tol=1e-4)
+
+
+def test_chunked_teacher_targets_exact() -> None:
+    from d4_equiv.gpu_distill import compute_teacher_targets
+    from katago.train.model_pytorch import Model
+
+    torch.manual_seed(99)
+    cfg = dict(modelconfigs.config_of_name["b10c384h6nbttflrs-fson-silu-rsnh"])
+    m = Model(cfg, pos_len=19)
+    m.initialize()
+    m.use_flex_attention = False
+    m.eval()
+    with torch.no_grad():
+        for p in m.parameters():
+            if p.numel() > 0:
+                p.add_(torch.randn_like(p) * 0.02)
+
+    x_sp = torch.zeros(2, 22, 19, 19)
+    x_sp[:, 0] = 1.0
+    x_sp[:, 1] = (torch.rand(2, 19, 19) > 0.7).float()
+    x_gl = torch.randn(2, 19) * 0.2
+
+    t_c1 = compute_teacher_targets(m, x_sp, x_gl, num_symms=8, use_bf16=False, symm_chunk=1)
+    t_c4 = compute_teacher_targets(m, x_sp, x_gl, num_symms=8, use_bf16=False, symm_chunk=4)
+    t_c8 = compute_teacher_targets(m, x_sp, x_gl, num_symms=8, use_bf16=False, symm_chunk=8)
+
+    for a, b, c in zip(t_c1, t_c4, t_c8):
+        assert (a - b).abs().max().item() < 1e-5
+        assert (a - c).abs().max().item() < 1e-5

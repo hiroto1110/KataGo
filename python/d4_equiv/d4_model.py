@@ -185,6 +185,25 @@ def build_v_head_gather(
     return gather
 
 
+@torch.no_grad()
+def _accumulate_orbit_grad(
+    param: torch.nn.Parameter,
+    orbit_id: torch.Tensor,
+    inv_sqrt_mult: torch.Tensor,
+    num_orbits: int,
+    grad: torch.Tensor,
+) -> None:
+    """Adjoint of EquivParam forward(): scatter-sum gradients back to orbit_weights."""
+    flat = grad.detach().reshape(-1).to(dtype=torch.float32, device=orbit_id.device)
+    sums = torch.zeros(num_orbits, dtype=torch.float32, device=flat.device)
+    sums.index_add_(0, orbit_id, flat)
+    g_orb = sums * inv_sqrt_mult
+    if param.grad is None:
+        param.grad = g_orb.clone()
+    else:
+        param.grad.add_(g_orb)
+
+
 class EquivParam1D(torch.nn.Module):
     """D4-equivariant 1D tensor parameterized by orbit representatives."""
 
@@ -206,6 +225,10 @@ class EquivParam1D(torch.nn.Module):
         sums.index_add_(0, self.orbit_id, flat)
         # w_mean = sums / m_o, and orbit_weights = sqrt(m_o) * w_mean = sums * inv_sqrt_mult
         self.orbit_weights.copy_(sums * self.inv_sqrt_mult)
+
+    def pull_grad_from_(self, grad: torch.Tensor) -> None:
+        """Accumulate expanded-tensor gradient into orbit_weights.grad."""
+        _accumulate_orbit_grad(self.orbit_weights, self.orbit_id, self.inv_sqrt_mult, self.num_orbits, grad)
 
     def forward(self) -> torch.Tensor:
         vals = self.orbit_weights * self.inv_sqrt_mult
@@ -244,6 +267,10 @@ class EquivParamTensor(torch.nn.Module):
         sums = torch.zeros(self.num_orbits, dtype=torch.float32, device=flat.device)
         sums.index_add_(0, self.orbit_id, flat)
         self.orbit_weights.copy_(sums * self.inv_sqrt_mult)
+
+    def pull_grad_from_(self, grad: torch.Tensor) -> None:
+        """Accumulate expanded-tensor gradient into orbit_weights.grad."""
+        _accumulate_orbit_grad(self.orbit_weights, self.orbit_id, self.inv_sqrt_mult, self.num_orbits, grad)
 
     def forward(self) -> torch.Tensor:
         vals = self.orbit_weights * self.inv_sqrt_mult
@@ -311,6 +338,21 @@ class EquivRoPEFreqs(torch.nn.Module):
         raw_mean = sums / counts.clamp(min=1.0)
         projected = torch.bmm(self.freq_proj_mat, raw_mean.unsqueeze(-1)).squeeze(-1)
         self.free_freqs.copy_(projected)
+
+    @torch.no_grad()
+    def pull_grad_from_(self, grad: torch.Tensor) -> None:
+        """Adjoint of EquivRoPEFreqs forward(): accumulate expanded grad into free_freqs.grad."""
+        flat = grad.detach().reshape(self.num_heads * self.num_pairs, 2).to(
+            dtype=torch.float32, device=self.rope_orbit_idx.device
+        )
+        g_sel = torch.bmm(self.rope_orbit_mat.transpose(-2, -1), flat.unsqueeze(-1)).squeeze(-1)
+        g_eff = torch.zeros(self.num_free, 2, dtype=torch.float32, device=flat.device)
+        g_eff.index_add_(0, self.rope_orbit_idx, g_sel)
+        g_free = torch.bmm(self.freq_proj_mat.transpose(-2, -1), g_eff.unsqueeze(-1)).squeeze(-1)
+        if self.free_freqs.grad is None:
+            self.free_freqs.grad = g_free.clone()
+        else:
+            self.free_freqs.grad.add_(g_free)
 
     def forward(self) -> torch.Tensor:
         eff_free = torch.bmm(self.freq_proj_mat, self.free_freqs.unsqueeze(-1)).squeeze(-1)
@@ -544,6 +586,16 @@ class D4EquivariantKataGoModel(torch.nn.Module):
         bind_2d("value_head.conv_seki.weight", g_4, g_trunk, vh.conv_seki.weight.data.squeeze(-1).squeeze(-1), tuple(vh.conv_seki.weight.shape))
 
         # Freeze original Parameters that are now driven by equiv_modules so optimizers don't update them directly
+        base_param_map = dict(base_model.named_parameters())
+        self._unconstrained_param_names: List[str] = [
+            pname
+            for pname, param in base_model.named_parameters()
+            if pname not in self._constrained_param_names and param.requires_grad
+        ]
+        self._binding_list: List[Tuple[torch.nn.Parameter, torch.nn.Module, Tuple[int, ...]]] = [
+            (base_param_map[pname], self.equiv_modules[key], view_shape)
+            for pname, (key, view_shape) in self._param_binding.items()
+        ]
         for pname, param in base_model.named_parameters():
             if pname in self._constrained_param_names:
                 param.requires_grad_(False)
@@ -555,6 +607,24 @@ class D4EquivariantKataGoModel(torch.nn.Module):
             if pname not in self._constrained_param_names and p.requires_grad:
                 params.append(p)
         return params
+
+    def all_trainable_parameters(self) -> List[torch.nn.Parameter]:
+        """All D4 orbit parameters plus all originally-unconstrained head parameters."""
+        base_param_map = dict(self.base_model.named_parameters())
+        params: List[torch.nn.Parameter] = list(self.equiv_modules.parameters())
+        for pname in self._unconstrained_param_names:
+            params.append(base_param_map[pname])
+        return params
+
+    def set_native_grad_flags(self, train_constrained: bool, train_unconstrained: bool) -> None:
+        """Toggle requires_grad on base_model and equiv_modules for direct compiled base_model execution."""
+        base_param_map = dict(self.base_model.named_parameters())
+        for base_param, _, _ in self._binding_list:
+            base_param.requires_grad_(train_constrained)
+        for pname in self._unconstrained_param_names:
+            base_param_map[pname].requires_grad_(train_unconstrained)
+        for p in self.equiv_modules.parameters():
+            p.requires_grad_(train_constrained)
 
     def _build_functional_params(self) -> Dict[str, torch.Tensor]:
         params: Dict[str, torch.Tensor] = {}
@@ -575,9 +645,17 @@ class D4EquivariantKataGoModel(torch.nn.Module):
     @torch.no_grad()
     def sync_into_base_model(self) -> None:
         """Materialize all equivariant weights into base_model's Parameters."""
-        base_params = dict(self.base_model.named_parameters())
-        for pname, (key, view_shape) in self._param_binding.items():
-            base_params[pname].data.copy_(self.equiv_modules[key]().view(view_shape))
+        for base_param, equiv_mod, view_shape in self._binding_list:
+            base_param.data.copy_(equiv_mod().view(view_shape))
+
+    @torch.no_grad()
+    def pull_grads_from_base_model(self, zero_base_grads: bool = True) -> None:
+        """Pull expanded Parameter gradients from base_model back into equiv_modules."""
+        for base_param, equiv_mod, _ in self._binding_list:
+            if base_param.grad is not None:
+                equiv_mod.pull_grad_from_(base_param.grad)
+                if zero_base_grads:
+                    base_param.grad = None
 
     @torch.no_grad()
     def export_to_standard_model(self) -> Model:

@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import glob
 import json
 import math
 import os
+import queue
 import subprocess
 import sys
+import threading
 import time
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -27,12 +30,13 @@ from katago.train.data_processing_pytorch import (  # noqa: E402
     pad_global_targets_nc,
 )
 from katago.train.model_pytorch import Model  # noqa: E402
+from katago.train.trainloop_helpers import configure_model_for_compile  # noqa: E402
 
 from d4_equiv.d4_group import D4_INV  # noqa: E402
 from d4_equiv.d4_model import D4EquivariantKataGoModel  # noqa: E402
 from d4_equiv.eval_model import eval_model_on_tensors, load_npz_all_or_slice  # noqa: E402
 from d4_equiv.load_bin_gz import load_transformer_from_bin_gz  # noqa: E402
-from d4_equiv.mini_distill_check import build_condition_model, verify_bin_export_roundtrip  # noqa: E402
+from d4_equiv.mini_distill_check import build_condition_model  # noqa: E402
 
 
 def discover_npz_files(train_data_arg: str) -> List[str]:
@@ -49,7 +53,7 @@ def discover_npz_files(train_data_arg: str) -> List[str]:
 
 
 class PackedNpzShuffleStream:
-    """Streams packed KataGo .npz shards through an in-memory rolling row shuffle pool."""
+    """Streams packed KataGo .npz shards through an async multi-threaded rolling row shuffle pool."""
 
     def __init__(
         self,
@@ -59,6 +63,8 @@ class PackedNpzShuffleStream:
         include_pol_tgt: bool = True,
         row_slice: Optional[Tuple[int, int]] = None,
         seed: int = 2026,
+        num_load_workers: int = 4,
+        pin_memory: bool = False,
     ) -> None:
         self.npz_files = list(npz_files)
         self.batch_size = batch_size
@@ -66,6 +72,8 @@ class PackedNpzShuffleStream:
         self.include_pol_tgt = include_pol_tgt
         self.row_slice = row_slice
         self.rng = np.random.default_rng(seed)
+        self.num_load_workers = max(1, num_load_workers)
+        self.pin_memory = pin_memory
 
     def _load_packed_shard(self, path: str) -> Dict[str, Optional[np.ndarray]]:
         with np.load(path) as npz:
@@ -82,64 +90,120 @@ class PackedNpzShuffleStream:
                 "glob_tgt": pad_global_targets_nc(npz["globalTargetsNC"][start:end]).astype(np.float32, copy=True),
             }
 
+    def _assemble_pool(
+        self, loaded: List[Dict[str, Optional[np.ndarray]]], rng: np.random.Generator
+    ) -> Optional[Tuple[np.ndarray, np.ndarray, Optional[np.ndarray], np.ndarray, np.ndarray]]:
+        if not loaded:
+            return None
+        bin_packed = np.concatenate([d["bin_packed"] for d in loaded], axis=0)  # type: ignore[arg-type]
+        glob_in = np.concatenate([d["glob"] for d in loaded], axis=0)  # type: ignore[arg-type]
+        glob_tgt = np.concatenate([d["glob_tgt"] for d in loaded], axis=0)  # type: ignore[arg-type]
+        pol_tgt = (
+            np.concatenate([d["pol_tgt"] for d in loaded], axis=0)  # type: ignore[arg-type]
+            if self.include_pol_tgt
+            else None
+        )
+        total = glob_in.shape[0]
+        if total < self.batch_size:
+            return None
+        perm = rng.permutation(total)
+        return bin_packed, glob_in, pol_tgt, glob_tgt, perm
+
     def __iter__(self) -> Iterator[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
         empty_pol = torch.empty((0,), dtype=torch.float32)
-        while True:
-            file_order = list(self.npz_files)
-            self.rng.shuffle(file_order)
-            loaded: List[Dict[str, Optional[np.ndarray]]] = []
-            loaded_rows = 0
+        out_q: queue.Queue[object] = queue.Queue(maxsize=1)
+        stop_event = threading.Event()
+        prod_seed = int(self.rng.integers(0, 2**31 - 1))
 
-            def _drain_pool() -> Iterator[Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]]:
-                if not loaded:
-                    return
-                bin_packed = np.concatenate([d["bin_packed"] for d in loaded], axis=0)  # type: ignore[arg-type]
-                glob_in = np.concatenate([d["glob"] for d in loaded], axis=0)  # type: ignore[arg-type]
-                glob_tgt = np.concatenate([d["glob_tgt"] for d in loaded], axis=0)  # type: ignore[arg-type]
-                pol_tgt = (
-                    np.concatenate([d["pol_tgt"] for d in loaded], axis=0)  # type: ignore[arg-type]
-                    if self.include_pol_tgt
-                    else None
-                )
-                loaded.clear()
+        def _producer() -> None:
+            prod_rng = np.random.default_rng(prod_seed)
+            try:
+                with ThreadPoolExecutor(max_workers=self.num_load_workers) as executor:
+                    while not stop_event.is_set():
+                        file_order = list(self.npz_files)
+                        prod_rng.shuffle(file_order)
+                        loaded: List[Dict[str, Optional[np.ndarray]]] = []
+                        loaded_rows = 0
+                        chunk_span = max(1, min(len(file_order), self.num_load_workers * 2))
+                        for s in range(0, len(file_order), chunk_span):
+                            if stop_event.is_set():
+                                return
+                            sub_paths = file_order[s : s + chunk_span]
+                            shards = list(executor.map(self._load_packed_shard, sub_paths))
+                            for shard in shards:
+                                n_shard = int(shard["glob"].shape[0])  # type: ignore[union-attr]
+                                if n_shard == 0:
+                                    continue
+                                loaded.append(shard)
+                                loaded_rows += n_shard
+                                if loaded_rows >= self.pool_rows:
+                                    pool = self._assemble_pool(loaded, prod_rng)
+                                    loaded.clear()
+                                    loaded_rows = 0
+                                    if pool is not None:
+                                        while not stop_event.is_set():
+                                            try:
+                                                out_q.put(pool, timeout=0.2)
+                                                break
+                                            except queue.Full:
+                                                continue
+                        if loaded and not stop_event.is_set():
+                            pool = self._assemble_pool(loaded, prod_rng)
+                            loaded.clear()
+                            if pool is not None:
+                                while not stop_event.is_set():
+                                    try:
+                                        out_q.put(pool, timeout=0.2)
+                                        break
+                                    except queue.Full:
+                                        continue
+            except BaseException as exc:
+                while not stop_event.is_set():
+                    try:
+                        out_q.put(exc, timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+
+        thread = threading.Thread(target=_producer, daemon=True)
+        thread.start()
+        try:
+            while True:
+                item = out_q.get()
+                if isinstance(item, BaseException):
+                    raise item
+                bin_packed, glob_in, pol_tgt, glob_tgt, perm = item  # type: ignore[misc]
                 total = glob_in.shape[0]
-                if total < self.batch_size:
-                    return
-                perm = self.rng.permutation(total)
                 usable = (total // self.batch_size) * self.batch_size
                 for off in range(0, usable, self.batch_size):
                     idx = perm[off : off + self.batch_size]
                     unpacked = np.unpackbits(bin_packed[idx], axis=2)[:, :, :361].reshape(
                         self.batch_size, 22, 19, 19
                     ).astype(np.float32)
-                    yield (
-                        torch.from_numpy(unpacked),
-                        torch.from_numpy(glob_in[idx]),
-                        torch.from_numpy(pol_tgt[idx]) if pol_tgt is not None else empty_pol,
-                        torch.from_numpy(glob_tgt[idx]),
-                    )
-
-            for path in file_order:
-                shard = self._load_packed_shard(path)
-                n_shard = int(shard["glob"].shape[0])  # type: ignore[union-attr]
-                if n_shard == 0:
-                    continue
-                loaded.append(shard)
-                loaded_rows += n_shard
-                if loaded_rows >= self.pool_rows:
-                    yield from _drain_pool()
-                    loaded_rows = 0
-            if loaded:
-                yield from _drain_pool()
+                    t_bin = torch.from_numpy(unpacked)
+                    t_glob = torch.from_numpy(glob_in[idx])
+                    t_pol = torch.from_numpy(pol_tgt[idx]) if pol_tgt is not None else empty_pol
+                    t_gtgt = torch.from_numpy(glob_tgt[idx])
+                    if self.pin_memory:
+                        t_bin = t_bin.pin_memory()
+                        t_glob = t_glob.pin_memory()
+                        if t_pol.numel() > 0:
+                            t_pol = t_pol.pin_memory()
+                        t_gtgt = t_gtgt.pin_memory()
+                    yield t_bin, t_glob, t_pol, t_gtgt
+        finally:
+            stop_event.set()
 
 
 @torch.no_grad()
 def compute_teacher_targets(
-    teacher: Model,
+    teacher: Callable[[torch.Tensor, torch.Tensor], Tuple[Tuple[torch.Tensor, ...], ...]],
     bin_in: torch.Tensor,
     glob_in: torch.Tensor,
     num_symms: int,
     use_bf16: bool,
+    symm_chunk: int = 4,
+    rng: Optional[np.random.Generator] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Compute teacher targets averaged over `num_symms` D4 symmetries in canonical orientation."""
     B = bin_in.shape[0]
@@ -148,10 +212,12 @@ def compute_teacher_targets(
     elif num_symms == 4:
         symm_list = [0, 1, 2, 3]
     elif num_symms == 1:
-        symm_list = [0]
+        g_rand = int(rng.integers(0, 8)) if rng is not None else 0
+        symm_list = [g_rand]
     else:
         raise ValueError(f"--teacher-symms must be 1, 4, or 8, got {num_symms}")
 
+    chunk_sz = max(1, min(symm_chunk, len(symm_list)))
     inv_k = 1.0 / float(len(symm_list))
     pol0_acc = torch.zeros((B, 362), dtype=torch.float32, device=bin_in.device)
     pol5_acc = torch.zeros((B, 362), dtype=torch.float32, device=bin_in.device)
@@ -162,26 +228,42 @@ def compute_teacher_targets(
 
     amp_enabled = use_bf16 and bin_in.device.type == "cuda"
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
-        for g in symm_list:
-            xg = apply_symmetry(bin_in, g)
-            out = teacher(xg, glob_in)[0]
-            pl0 = out[0][:, 0, :].float()
-            pl5 = out[0][:, 5, :].float()
-            if g != 0:
-                ig = D4_INV[g]
-                p0_b = apply_symmetry(pl0[:, :361].reshape(B, 1, 19, 19), ig).reshape(B, 361)
-                p5_b = apply_symmetry(pl5[:, :361].reshape(B, 1, 19, 19), ig).reshape(B, 361)
-                pl0 = torch.cat([p0_b, pl0[:, 361:]], dim=-1)
-                pl5 = torch.cat([p5_b, pl5[:, 361:]], dim=-1)
-                ow_g = apply_symmetry(torch.tanh(out[4].float()), ig)
+        for off in range(0, len(symm_list), chunk_sz):
+            chunk = symm_list[off : off + chunk_sz]
+            k = len(chunk)
+            if k == 1:
+                g0 = chunk[0]
+                x_cat = apply_symmetry(bin_in, g0)
+                g_cat = glob_in
             else:
-                ow_g = torch.tanh(out[4].float())
-            pol0_acc += torch.softmax(pl0, dim=-1) * inv_k
-            pol5_acc += torch.softmax(pl5, dim=-1) * inv_k
-            val_acc += torch.softmax(out[1].float(), dim=-1) * inv_k
-            own_acc += ow_g * inv_k
-            misc_acc += out[2][:, :4].float() * inv_k
-            moremisc_acc += out[3][:, :2].float() * inv_k
+                x_cat = torch.cat([apply_symmetry(bin_in, g) for g in chunk], dim=0)
+                g_cat = glob_in.repeat(k, 1)
+            out = teacher(x_cat, g_cat)[0]
+
+            pl0_all = out[0][:, 0, :].float().view(k, B, 362)
+            pl5_all = out[0][:, 5, :].float().view(k, B, 362)
+            val_all = torch.softmax(out[1].float(), dim=-1).view(k, B, 3)
+            own_all = torch.tanh(out[4].float()).view(k, B, 1, 19, 19)
+            misc_all = out[2][:, :4].float().view(k, B, 4)
+            more_all = out[3][:, :2].float().view(k, B, 2)
+
+            for i_s, g in enumerate(chunk):
+                pl0 = pl0_all[i_s]
+                pl5 = pl5_all[i_s]
+                ow_g = own_all[i_s]
+                if g != 0:
+                    ig = D4_INV[g]
+                    p0_b = apply_symmetry(pl0[:, :361].reshape(B, 1, 19, 19), ig).reshape(B, 361)
+                    p5_b = apply_symmetry(pl5[:, :361].reshape(B, 1, 19, 19), ig).reshape(B, 361)
+                    pl0 = torch.cat([p0_b, pl0[:, 361:]], dim=-1)
+                    pl5 = torch.cat([p5_b, pl5[:, 361:]], dim=-1)
+                    ow_g = apply_symmetry(ow_g, ig)
+                pol0_acc.add_(torch.softmax(pl0, dim=-1), alpha=inv_k)
+                pol5_acc.add_(torch.softmax(pl5, dim=-1), alpha=inv_k)
+                val_acc.add_(val_all[i_s], alpha=inv_k)
+                own_acc.add_(ow_g, alpha=inv_k)
+                misc_acc.add_(misc_all[i_s], alpha=inv_k)
+                moremisc_acc.add_(more_all[i_s], alpha=inv_k)
 
     return pol0_acc, pol5_acc, val_acc, own_acc, misc_acc, moremisc_acc
 
@@ -193,6 +275,7 @@ def compute_distill_loss(
     pol_tgt_data: Optional[torch.Tensor] = None,
     val_tgt_data: Optional[torch.Tensor] = None,
     data_loss_weight: float = 0.0,
+    compute_metrics: bool = True,
 ) -> Tuple[torch.Tensor, Dict[str, float]]:
     t_pol0, t_pol5, t_val, t_own, t_misc4, t_more2 = teacher_targets
 
@@ -213,14 +296,7 @@ def compute_distill_loss(
 
     total = 1.0 * kl_pol0 + 0.25 * kl_pol5 + 1.5 * kl_val + 2.0 * mse_own + 0.2 * loss_misc
 
-    metrics = {
-        "kl_pol0": float(kl_pol0.item()),
-        "kl_pol5": float(kl_pol5.item()),
-        "kl_val": float(kl_val.item()),
-        "mse_own": float(mse_own.item()),
-        "loss_misc": float(loss_misc.item()),
-    }
-
+    ce_pol_d: Optional[torch.Tensor] = None
     if data_loss_weight > 0.0 and pol_tgt_data is not None and val_tgt_data is not None:
         pol_sum = pol_tgt_data.sum(dim=-1)
         has_pol = pol_sum > 0
@@ -231,9 +307,20 @@ def compute_distill_loss(
             ce_pol_d = kl_pol0.new_zeros(())
         ce_val_d = -(val_tgt_data * s_val_logp).sum(dim=-1).mean()
         total = total + data_loss_weight * (ce_pol_d + 1.5 * ce_val_d)
-        metrics["data_ce_pol"] = float(ce_pol_d.item())
 
-    metrics["loss"] = float(total.item())
+    if not compute_metrics:
+        return total, {}
+
+    metrics = {
+        "kl_pol0": float(kl_pol0.item()),
+        "kl_pol5": float(kl_pol5.item()),
+        "kl_val": float(kl_val.item()),
+        "mse_own": float(mse_own.item()),
+        "loss_misc": float(loss_misc.item()),
+        "loss": float(total.item()),
+    }
+    if ce_pol_d is not None:
+        metrics["data_ce_pol"] = float(ce_pol_d.item())
     return total, metrics
 
 
@@ -243,7 +330,7 @@ def run_sanity_check(
     glob_in: torch.Tensor,
     use_bf16: bool,
 ) -> None:
-    """Quick eager 1-step forward/backward grad check and 8-symmetry equivariance check."""
+    """Quick eager 1-step native forward/backward grad check and 8-symmetry equivariance check."""
     x_sp = bin_in[:4]
     x_gl = glob_in[:4]
     if x_sp.device.type == "cuda":
@@ -257,7 +344,9 @@ def run_sanity_check(
         )
     else:
         print(f"[Env] torch={torch.__version__} device={x_sp.device}", flush=True)
+
     d4_model.eval()
+    d4_model.sync_into_base_model()
     amp_enabled = use_bf16 and x_sp.device.type == "cuda"
     mask_b = x_sp[:, 0].reshape(4, 361) > 0.5
     valid_m = torch.cat([mask_b, torch.ones(4, 1, dtype=torch.bool, device=x_sp.device)], dim=-1)
@@ -265,14 +354,14 @@ def run_sanity_check(
     @torch.no_grad()
     def _measure_symm_diff(amp_bf16: bool) -> Tuple[float, float]:
         with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_bf16):
-            out0 = d4_model(x_sp, x_gl)[0]
+            out0 = d4_model.base_model(x_sp, x_gl)[0]
         p0 = out0[0][:, 0, :].float()
         v0 = out0[1].float()
         max_pdiff = 0.0
         max_vdiff = 0.0
         for g in range(1, 8):
             with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_bf16):
-                og = d4_model(apply_symmetry(x_sp, g), x_gl)[0]
+                og = d4_model.base_model(apply_symmetry(x_sp, g), x_gl)[0]
             pg = og[0][:, 0, :].float()
             pg_b = apply_symmetry(pg[:, :361].reshape(4, 1, 19, 19), D4_INV[g]).reshape(4, 361)
             pg_c = torch.cat([pg_b, pg[:, 361:]], dim=-1)
@@ -311,22 +400,26 @@ def run_sanity_check(
             f"D4 BF16 symmetry exceeded sanity bound: {max_pdiff_bf16}"
         )
 
+    # Check native sync -> forward -> backward -> adjoint pull_grads path
     d4_model.train()
-    params = d4_model.trainable_parameters()
+    d4_model.set_native_grad_flags(train_constrained=True, train_unconstrained=True)
+    params = d4_model.all_trainable_parameters()
     for p in params:
         p.grad = None
+    d4_model.sync_into_base_model()
     with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
-        out = d4_model(x_sp, x_gl)[0]
+        out = d4_model.base_model(x_sp, x_gl)[0]
         loss = sum(t.float().square().mean() for t in out)
     loss.backward()
+    d4_model.pull_grads_from_base_model(zero_base_grads=True)
     for p in params:
         assert p.grad is not None and torch.isfinite(p.grad).all(), "Missing or non-finite grad in sanity check"
         p.grad = None
     if x_sp.device.type == "cuda":
         peak_mib = torch.cuda.max_memory_allocated(x_sp.device) / (1024.0 * 1024.0)
-        print(f"[SanityCheck] Gradient check passed on {len(params)} parameter tensors (peak_vram={peak_mib:.1f} MiB).", flush=True)
+        print(f"[SanityCheck] Native adjoint gradient check passed on {len(params)} parameter tensors (peak_vram={peak_mib:.1f} MiB).", flush=True)
     else:
-        print(f"[SanityCheck] Gradient check passed on {len(params)} parameter tensors.", flush=True)
+        print(f"[SanityCheck] Native adjoint gradient check passed on {len(params)} parameter tensors.", flush=True)
 
 
 def lr_with_warmup_cosine(step: int, total_steps: int, base_lr: float, min_lr: float, warmup: int) -> float:
@@ -353,6 +446,7 @@ def save_checkpoint(
     args: argparse.Namespace,
 ) -> None:
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
+    d4_model.sync_into_base_model()
     payload = {
         "phase": phase,
         "global_step": global_step,
@@ -453,10 +547,13 @@ def main() -> None:
     parser.add_argument("--out-dir", required=True)
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--bf16", action="store_true", help="Use CUDA bfloat16 autocast")
-    parser.add_argument("--use-flex-attention", action="store_true", help="Keep FlexAttention enabled in student")
+    parser.add_argument("--no-flex-attention", action="store_true", help="Disable FlexAttention on CUDA")
+    parser.add_argument("--no-compile", action="store_true", help="Disable torch.compile on CUDA")
     parser.add_argument("--apply-history-dropout", action="store_true", help="Apply KataGo random history masking")
     parser.add_argument("--teacher-symms", type=int, default=8, choices=[1, 4, 8])
+    parser.add_argument("--teacher-symm-chunk", type=int, default=4, choices=[1, 2, 4, 8])
     parser.add_argument("--pool-rows", type=int, default=250_000, help="Target row count per shuffle buffer pool")
+    parser.add_argument("--num-load-workers", type=int, default=4, help="Parallel .npz loader threads")
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--grad-accum", type=int, default=1)
     parser.add_argument("--steps-a", type=int, default=2000)
@@ -477,7 +574,8 @@ def main() -> None:
 
     os.makedirs(args.out_dir, exist_ok=True)
     torch.manual_seed(args.seed)
-    if args.device == "cpu":
+    is_cuda = args.device.startswith("cuda")
+    if not is_cuda:
         torch.set_num_threads(min(16, os.cpu_count() or 4))
 
     t0 = time.time()
@@ -523,7 +621,7 @@ def main() -> None:
     free_params, total_params = d4_model.count_equiv_and_total_params()
     print(f"Student params: free={free_params:,} / total={total_params:,} ({100.0*free_params/total_params:.1f}%)", flush=True)
 
-    d4_model.base_model.use_flex_attention = args.use_flex_attention
+    d4_model.base_model.use_flex_attention = False
     d4_model.to(args.device)
     orig_model.to(args.device)
     orig_model.eval()
@@ -536,24 +634,70 @@ def main() -> None:
         d4_model.base_model.load_state_dict(ckpt["base_state_dict"])
         print(f"Resumed weights from {args.resume} (phase={ckpt['phase']}, step={ckpt['global_step']})", flush=True)
 
-    run_sanity_check(d4_model, val_bin[: min(4, val_bin.shape[0])].to(args.device), val_glob[: min(4, val_glob.shape[0])].to(args.device), args.bf16)
+    run_sanity_check(
+        d4_model,
+        val_bin[: min(4, val_bin.shape[0])].to(args.device),
+        val_glob[: min(4, val_glob.shape[0])].to(args.device),
+        args.bf16,
+    )
     if args.sanity_only:
         print("Sanity-only check finished cleanly.", flush=True)
         return
 
-    print("Evaluating teacher 8-symmetry baseline on validation split ...", flush=True)
-    teacher_val_metrics, teacher_val_8avg = eval_model_on_tensors(
-        orig_model,
-        val_bin,
-        val_glob,
-        val_pol_tgt,
-        val_val_tgt,
-        device=args.device,
-        batch_size=min(128, val_bin.shape[0]),
-        symm_limit=val_bin.shape[0],
-        use_bf16=False,
-    )
+    print("Evaluating teacher 8-symmetry baseline on validation split (FP32) ...", flush=True)
+    if is_cuda:
+        prev_m_tf32 = torch.backends.cuda.matmul.allow_tf32
+        prev_c_tf32 = torch.backends.cudnn.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        try:
+            teacher_val_metrics, teacher_val_8avg = eval_model_on_tensors(
+                orig_model,
+                val_bin,
+                val_glob,
+                val_pol_tgt,
+                val_val_tgt,
+                device=args.device,
+                batch_size=min(128, val_bin.shape[0]),
+                symm_limit=val_bin.shape[0],
+                use_bf16=False,
+            )
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev_m_tf32
+            torch.backends.cudnn.allow_tf32 = prev_c_tf32
+    else:
+        teacher_val_metrics, teacher_val_8avg = eval_model_on_tensors(
+            orig_model,
+            val_bin,
+            val_glob,
+            val_pol_tgt,
+            val_val_tgt,
+            device=args.device,
+            batch_size=min(128, val_bin.shape[0]),
+            symm_limit=val_bin.shape[0],
+            use_bf16=False,
+        )
     print("Teacher val baseline:", json.dumps(teacher_val_metrics, indent=2), flush=True)
+
+    # Enable CUDA training optimizations (TF32 + FlexAttention + per-block torch.compile)
+    use_flex = is_cuda and (not args.no_flex_attention)
+    use_compile = is_cuda and (not args.no_compile)
+    if is_cuda:
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+    orig_model.use_flex_attention = use_flex
+    d4_model.base_model.use_flex_attention = use_flex
+
+    teacher_fn: Callable = orig_model
+    student_fn: Callable = d4_model.base_model
+    if use_compile:
+        print(f"Compiling teacher and student models (flex_attention={use_flex}) ...", flush=True)
+        configure_model_for_compile(orig_model)
+        teacher_fn = torch.compile(orig_model, dynamic=False)
+        configure_model_for_compile(d4_model.base_model)
+        student_fn = torch.compile(d4_model.base_model, dynamic=False)
+    else:
+        print(f"Running eager mode (flex_attention={use_flex}, compile=False)", flush=True)
 
     stream = PackedNpzShuffleStream(
         train_files,
@@ -562,16 +706,12 @@ def main() -> None:
         include_pol_tgt=(args.data_loss_weight > 0.0),
         row_slice=train_slice,
         seed=args.seed,
+        num_load_workers=args.num_load_workers,
+        pin_memory=is_cuda,
     )
     data_iter = iter(stream)
     h_base, h_builder = build_history_matrices(orig_model.config, torch.device(args.device))
-
-    unconstrained_names = [
-        pname
-        for pname, p in d4_model.base_model.named_parameters()
-        if pname not in d4_model._constrained_param_names and p.requires_grad
-    ]
-    base_param_dict = dict(d4_model.base_model.named_parameters())
+    teacher_rng = np.random.default_rng(args.seed + 17)
 
     metrics_path = os.path.join(args.out_dir, "metrics.jsonl")
     best_val_kl = 1e18
@@ -579,26 +719,36 @@ def main() -> None:
     def eval_and_log(tag: str, step_num: int) -> float:
         nonlocal best_val_kl
         d4_model.eval()
-        # Use standard materialized model for fast eval
-        std_eval = d4_model.export_to_standard_model().to(args.device)
-        std_eval.use_flex_attention = False
-        m, _ = eval_model_on_tensors(
-            std_eval,
-            val_bin,
-            val_glob,
-            val_pol_tgt,
-            val_val_tgt,
-            device=args.device,
-            batch_size=min(128, val_bin.shape[0]),
-            symm_limit=min(64, val_bin.shape[0]),
-            use_bf16=False,
-            teacher_8avg=(
-                teacher_val_8avg[0][: min(64, val_bin.shape[0])],
-                teacher_val_8avg[1][: min(64, val_bin.shape[0])],
-                teacher_val_8avg[2][: min(64, val_bin.shape[0])],
-            ),
-        )
-        del std_eval
+        d4_model.sync_into_base_model()
+        saved_flex = d4_model.base_model.use_flex_attention
+        d4_model.base_model.use_flex_attention = False
+        if is_cuda:
+            pm = torch.backends.cuda.matmul.allow_tf32
+            pc = torch.backends.cudnn.allow_tf32
+            torch.backends.cuda.matmul.allow_tf32 = False
+            torch.backends.cudnn.allow_tf32 = False
+        try:
+            m, _ = eval_model_on_tensors(
+                d4_model.base_model,
+                val_bin,
+                val_glob,
+                val_pol_tgt,
+                val_val_tgt,
+                device=args.device,
+                batch_size=min(128, val_bin.shape[0]),
+                symm_limit=min(64, val_bin.shape[0]),
+                use_bf16=False,
+                teacher_8avg=(
+                    teacher_val_8avg[0][: min(64, val_bin.shape[0])],
+                    teacher_val_8avg[1][: min(64, val_bin.shape[0])],
+                    teacher_val_8avg[2][: min(64, val_bin.shape[0])],
+                ),
+            )
+        finally:
+            d4_model.base_model.use_flex_attention = saved_flex
+            if is_cuda:
+                torch.backends.cuda.matmul.allow_tf32 = pm
+                torch.backends.cudnn.allow_tf32 = pc
         d4_model.train()
         rec = {"tag": tag, "step": step_num, "elapsed_s": round(time.time() - t0, 1), **m}
         with open(metrics_path, "a") as mf:
@@ -612,20 +762,24 @@ def main() -> None:
 
     eval_and_log("step_0", 0)
 
-    def run_phase(phase_name: str, num_steps: int, params: List[torch.nn.Parameter], base_lr: float, warmup: int) -> None:
+    def run_phase(phase_name: str, num_steps: int, train_heads: bool, base_lr: float, warmup: int) -> None:
         if num_steps <= 0:
             return
-        opt = torch.optim.AdamW(params, lr=base_lr, weight_decay=args.weight_decay)
+        d4_model.set_native_grad_flags(train_constrained=True, train_unconstrained=train_heads)
+        params = d4_model.all_trainable_parameters() if train_heads else list(d4_model.equiv_modules.parameters())
+        opt = torch.optim.AdamW(params, lr=base_lr, weight_decay=args.weight_decay, fused=is_cuda)
         d4_model.train()
         tp0 = time.time()
         pos_count = 0
-        amp_enabled = args.bf16 and args.device.startswith("cuda")
+        amp_enabled = args.bf16 and is_cuda
 
         for step in range(num_steps):
             lr_now = lr_with_warmup_cosine(step, num_steps, base_lr, args.min_lr, warmup)
             set_optimizer_lr(opt, lr_now)
-            opt.zero_grad()
+            opt.zero_grad(set_to_none=True)
+            d4_model.sync_into_base_model()
 
+            is_log_step = step == 0 or (step + 1) % args.log_every == 0 or step == num_steps - 1
             agg_metrics: Dict[str, float] = {}
             for _ in range(args.grad_accum):
                 xb_cpu, xg_cpu, p_tgt_cpu, g_tgt_cpu = next(data_iter)
@@ -637,21 +791,37 @@ def main() -> None:
                 p_tgt = p_tgt_cpu.to(args.device, non_blocking=True) if args.data_loss_weight > 0 else None
                 v_tgt = g_tgt[:, 0:3] if args.data_loss_weight > 0 else None
 
-                t_tgts = compute_teacher_targets(orig_model, xb, xg, args.teacher_symms, args.bf16)
+                t_tgts = compute_teacher_targets(
+                    teacher_fn,
+                    xb,
+                    xg,
+                    args.teacher_symms,
+                    args.bf16,
+                    symm_chunk=args.teacher_symm_chunk,
+                    rng=teacher_rng,
+                )
                 with torch.amp.autocast("cuda", dtype=torch.bfloat16, enabled=amp_enabled):
-                    out = d4_model(xb, xg)[0]
+                    out = student_fn(xb, xg)[0]
                 loss, m = compute_distill_loss(
-                    out, t_tgts, xb[:, 0], pol_tgt_data=p_tgt, val_tgt_data=v_tgt, data_loss_weight=args.data_loss_weight
+                    out,
+                    t_tgts,
+                    xb[:, 0],
+                    pol_tgt_data=p_tgt,
+                    val_tgt_data=v_tgt,
+                    data_loss_weight=args.data_loss_weight,
+                    compute_metrics=is_log_step,
                 )
                 (loss / float(args.grad_accum)).backward()
-                for k, v in m.items():
-                    agg_metrics[k] = agg_metrics.get(k, 0.0) + v / float(args.grad_accum)
+                if is_log_step:
+                    for k, v in m.items():
+                        agg_metrics[k] = agg_metrics.get(k, 0.0) + v / float(args.grad_accum)
                 pos_count += xb.shape[0]
 
+            d4_model.pull_grads_from_base_model(zero_base_grads=True)
             torch.nn.utils.clip_grad_norm_(params, 1.0)
             opt.step()
 
-            if step == 0 or (step + 1) % args.log_every == 0 or step == num_steps - 1:
+            if is_log_step:
                 dt = max(1e-6, time.time() - tp0)
                 rate = pos_count / dt
                 eta_s = (num_steps - step - 1) * (dt / float(step + 1))
@@ -669,17 +839,11 @@ def main() -> None:
                 save_checkpoint(os.path.join(args.out_dir, "ckpt_latest.pt"), d4_model, phase_name, step + 1, best_val_kl, args)
 
     # Phase A: train constrained equiv_modules only
-    for pname in unconstrained_names:
-        base_param_dict[pname].requires_grad_(False)
-    run_phase("PhaseA", args.steps_a, list(d4_model.equiv_modules.parameters()), args.lr_a, warmup=min(100, args.steps_a // 5))
+    run_phase("PhaseA", args.steps_a, train_heads=False, base_lr=args.lr_a, warmup=min(100, args.steps_a // 5))
     eval_and_log("after_PhaseA", args.steps_a)
 
-    # Phase B: restore unconstrained heads and train all trainable_parameters()
-    for pname in unconstrained_names:
-        base_param_dict[pname].requires_grad_(True)
-    for pname in d4_model._constrained_param_names:
-        assert not base_param_dict[pname].requires_grad
-    run_phase("PhaseB", args.steps_b, d4_model.trainable_parameters(), args.lr_b, warmup=args.warmup_b)
+    # Phase B: train constrained equiv_modules + unconstrained heads
+    run_phase("PhaseB", args.steps_b, train_heads=True, base_lr=args.lr_b, warmup=args.warmup_b)
     eval_and_log("after_PhaseB", args.steps_b)
     save_checkpoint(os.path.join(args.out_dir, "ckpt_final.pt"), d4_model, "done", args.steps_b, best_val_kl, args)
 
