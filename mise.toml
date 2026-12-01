@@ -33,3 +33,11 @@ run = "uv run --no-sync python -u python/d4_equiv/prepare_val_npz.py"
 [tasks.export-ckpt]
 description = "Export a saved D4 checkpoint (.pt) to KataGo v17 .bin"
 run = "uv run --no-sync python -u python/d4_equiv/export_ckpt.py"
+
+[tasks.remote-status]
+description = "Check remote flareon runs and metrics tail"
+run = "uv run --no-sync python -u python/d4_equiv/sync_remote.py status"
+
+[tasks.pull-run]
+description = "Pull metrics, logs, and optional binaries from a flareon run"
+run = "uv run --no-sync python -u python/d4_equiv/sync_remote.py pull"
