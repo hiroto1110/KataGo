@@ -306,7 +306,13 @@ def _read_transformer_ffn_into(
         block.ffn_linear2.weight[:, :ffn_dim_file].copy_(w2)
 
 
-def _infer_config_name(model_name: str, trunk_norm_kind: int) -> str:
+def _infer_config_name(
+    model_name: str,
+    trunk_norm_kind: int,
+    num_blocks: int = 0,
+    c_trunk: int = 0,
+    c_mid: int = 0,
+) -> str:
     # e.g. "b10c384h6nbttflrs" + "-fson-silu-rsnh" (or "-fson-silu")
     if model_name in modelconfigs.config_of_name:
         suffix = "-fson-silu-rsnh" if trunk_norm_kind >= 1 else "-fson-silu"
@@ -314,6 +320,8 @@ def _infer_config_name(model_name: str, trunk_norm_kind: int) -> str:
         if cand in modelconfigs.config_of_name:
             return cand
         return model_name
+    if (num_blocks, c_trunk, c_mid) == (10, 384, 192):
+        return "b10c384h6nbttflrs-fson-silu-rsnh" if trunk_norm_kind >= 1 else "b10c384h6nbttflrs-fson-silu"
     raise ValueError(f"Unknown exported model_name {model_name!r}")
 
 
@@ -360,7 +368,9 @@ def load_transformer_from_bin_gz(
         _ = reader.read_int()
 
     if config_name is None:
-        config_name = _infer_config_name(model_name, trunk_norm_kind)
+        config_name = _infer_config_name(
+            model_name, trunk_norm_kind, num_blocks=num_blocks, c_trunk=c_trunk, c_mid=c_mid
+        )
 
     config = dict(modelconfigs.config_of_name[config_name])
     if prefer_pass_alive_suicide:

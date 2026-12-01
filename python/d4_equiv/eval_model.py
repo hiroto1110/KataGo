@@ -71,6 +71,35 @@ def eval_model_on_tensors(
     use_bf16: bool = False,
     teacher_8avg: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
 ) -> Tuple[Dict[str, float], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
+    if device.startswith("cuda") and not use_bf16:
+        prev_matmul_tf32 = torch.backends.cuda.matmul.allow_tf32
+        prev_cudnn_tf32 = torch.backends.cudnn.allow_tf32
+        torch.backends.cuda.matmul.allow_tf32 = False
+        torch.backends.cudnn.allow_tf32 = False
+        try:
+            return _eval_model_on_tensors_impl(
+                model, bin_in, glob_in, pol_tgt, val_tgt, device, batch_size, symm_limit, use_bf16, teacher_8avg
+            )
+        finally:
+            torch.backends.cuda.matmul.allow_tf32 = prev_matmul_tf32
+            torch.backends.cudnn.allow_tf32 = prev_cudnn_tf32
+    return _eval_model_on_tensors_impl(
+        model, bin_in, glob_in, pol_tgt, val_tgt, device, batch_size, symm_limit, use_bf16, teacher_8avg
+    )
+
+
+def _eval_model_on_tensors_impl(
+    model: torch.nn.Module,
+    bin_in: torch.Tensor,
+    glob_in: torch.Tensor,
+    pol_tgt: torch.Tensor,
+    val_tgt: torch.Tensor,
+    device: str,
+    batch_size: int = 64,
+    symm_limit: Optional[int] = None,
+    use_bf16: bool = False,
+    teacher_8avg: Optional[Tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = None,
+) -> Tuple[Dict[str, float], Tuple[torch.Tensor, torch.Tensor, torch.Tensor]]:
     N = bin_in.shape[0]
     amp_ctx = torch.amp.autocast("cuda", dtype=torch.bfloat16) if (use_bf16 and device.startswith("cuda")) else None
 
