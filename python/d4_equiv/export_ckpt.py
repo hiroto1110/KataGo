@@ -17,7 +17,7 @@ from katago.train import modelconfigs  # noqa: E402
 
 from d4_equiv.d4_model import D4ArchSpec, D4EquivariantKataGoModel  # noqa: E402
 from d4_equiv.eval_model import load_npz_all_or_slice  # noqa: E402
-from d4_equiv.gpu_distill import export_v17_bin  # noqa: E402
+from d4_equiv.gpu_distill import arch_spec_from_dict, export_v17_bin  # noqa: E402
 
 
 def _make_arch_for_cond(cond: str) -> D4ArchSpec:
@@ -62,7 +62,7 @@ def main() -> None:
     ckpt = torch.load(args.ckpt, map_location="cpu", weights_only=False)
     cond = ckpt["args"]["cond"]
     cfg = dict(modelconfigs.config_of_name["b10c384h6nbttflrs-fson-silu-rsnh"])
-    arch = _make_arch_for_cond(cond)
+    arch = arch_spec_from_dict(ckpt["arch_spec"]) if "arch_spec" in ckpt else _make_arch_for_cond(cond)
 
     d4_model = D4EquivariantKataGoModel(cfg, arch, pos_len=19, base_model=None)
     d4_model.base_model.use_flex_attention = False

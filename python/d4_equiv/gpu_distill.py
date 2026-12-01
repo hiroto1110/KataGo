@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict
 import glob
 import json
 import math
@@ -13,7 +14,7 @@ import subprocess
 import sys
 import threading
 import time
-from typing import Callable, Dict, Iterator, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple
 
 import numpy as np
 import torch
@@ -33,7 +34,7 @@ from katago.train.model_pytorch import Model  # noqa: E402
 from katago.train.trainloop_helpers import configure_model_for_compile  # noqa: E402
 
 from d4_equiv.d4_group import D4_INV  # noqa: E402
-from d4_equiv.d4_model import D4EquivariantKataGoModel  # noqa: E402
+from d4_equiv.d4_model import D4ArchSpec, D4EquivariantKataGoModel  # noqa: E402
 from d4_equiv.eval_model import eval_model_on_tensors, load_npz_all_or_slice  # noqa: E402
 from d4_equiv.load_bin_gz import load_transformer_from_bin_gz  # noqa: E402
 from d4_equiv.mini_distill_check import build_condition_model  # noqa: E402
@@ -437,6 +438,18 @@ def set_optimizer_lr(opt: torch.optim.Optimizer, lr: float) -> None:
         pg["lr"] = lr
 
 
+def arch_spec_from_dict(s: Dict[str, Any]) -> D4ArchSpec:
+    """Reconstruct a D4ArchSpec from a serialized JSON/checkpoint dict."""
+    return D4ArchSpec(
+        trunk_spec=[(str(k), int(c)) for k, c in s["trunk_spec"]],
+        mid_spec=[(str(k), int(c)) for k, c in s["mid_spec"]],
+        ffn_spec=[(str(k), int(c)) for k, c in s["ffn_spec"]],
+        attn_head_specs=[[str(x) for x in layer] for layer in s["attn_head_specs"]],
+        quot4_v_a1_channels=int(s["quot4_v_a1_channels"]),
+        a1_head_v_a1_channels=int(s["a1_head_v_a1_channels"]),
+    )
+
+
 def save_checkpoint(
     path: str,
     d4_model: D4EquivariantKataGoModel,
@@ -451,6 +464,7 @@ def save_checkpoint(
         "phase": phase,
         "global_step": global_step,
         "best_val_kl": best_val_kl,
+        "arch_spec": asdict(d4_model.arch_spec),
         "equiv_state_dict": d4_model.equiv_modules.state_dict(),
         "base_state_dict": d4_model.base_model.state_dict(),
         "args": vars(args),
@@ -535,7 +549,13 @@ def main() -> None:
     parser.add_argument(
         "--cond",
         required=True,
-        choices=["random_PureA1_q4r8", "inherit_PureA1_reg8", "inherit_PureA1_q4r8", "inherit_Hybrid_t4m2f8_q4r8"],
+        choices=[
+            "random_PureA1_q4r8",
+            "inherit_PureA1_reg8",
+            "inherit_PureA1_q4r8",
+            "inherit_Hybrid_t4m2f8_q4r8",
+            "inherit_Q4mixed_t8m4f16_q4r8",
+        ],
     )
     default_teacher = os.path.join(
         os.path.dirname(_KATAGO_PYTHON_DIR), "d4_work", "models", "kata1-tf2-b10c384-s2941M-d5872M.bin.gz"
@@ -607,17 +627,28 @@ def main() -> None:
         val_npz_path, max_positions=args.max_val, offset=val_offset
     )
 
-    # Align on CPU using up to 48 val positions
-    n_align = min(48, val_bin.shape[0])
-    print(f"Building student model ({args.cond}) on CPU ...", flush=True)
-    d4_model, build_info = build_condition_model(
-        args.cond,
-        orig_model,
-        val_bin[:n_align],
-        val_glob[:n_align],
-        val_bin[: min(8, n_align)],
-        val_glob[: min(8, n_align)],
-    )
+    resume_ckpt: Optional[Dict[str, Any]] = None
+    if args.resume:
+        resume_ckpt = torch.load(args.resume, map_location="cpu", weights_only=False)
+
+    if resume_ckpt is not None and "arch_spec" in resume_ckpt:
+        print(f"Reconstructing student model from checkpoint arch_spec ({args.resume}) ...", flush=True)
+        arch = arch_spec_from_dict(resume_ckpt["arch_spec"])
+        d4_model = D4EquivariantKataGoModel(orig_model.config, arch, pos_len=19, base_model=None)
+        d4_model.base_model.use_flex_attention = False
+        build_info: Dict[str, Any] = {"resumed_from": args.resume}
+    else:
+        # Align on CPU using up to 48 val positions
+        n_align = min(48, val_bin.shape[0])
+        print(f"Building student model ({args.cond}) on CPU ...", flush=True)
+        d4_model, build_info = build_condition_model(
+            args.cond,
+            orig_model,
+            val_bin[:n_align],
+            val_glob[:n_align],
+            val_bin[: min(8, n_align)],
+            val_glob[: min(8, n_align)],
+        )
     free_params, total_params = d4_model.count_equiv_and_total_params()
     print(f"Student params: free={free_params:,} / total={total_params:,} ({100.0*free_params/total_params:.1f}%)", flush=True)
 
@@ -628,11 +659,13 @@ def main() -> None:
     for p in orig_model.parameters():
         p.requires_grad_(False)
 
-    if args.resume:
-        ckpt = torch.load(args.resume, map_location=args.device)
-        d4_model.equiv_modules.load_state_dict(ckpt["equiv_state_dict"])
-        d4_model.base_model.load_state_dict(ckpt["base_state_dict"])
-        print(f"Resumed weights from {args.resume} (phase={ckpt['phase']}, step={ckpt['global_step']})", flush=True)
+    if resume_ckpt is not None:
+        d4_model.equiv_modules.load_state_dict(resume_ckpt["equiv_state_dict"])
+        d4_model.base_model.load_state_dict(resume_ckpt["base_state_dict"])
+        print(
+            f"Resumed weights from {args.resume} (phase={resume_ckpt['phase']}, step={resume_ckpt['global_step']})",
+            flush=True,
+        )
 
     run_sanity_check(
         d4_model,
@@ -859,6 +892,7 @@ def main() -> None:
         "total_elapsed_s": round(time.time() - t0, 2),
         "args": vars(args),
         "build_info": {k: v for k, v in build_info.items() if k != "align_summary"},
+        "attn_head_specs": d4_model.arch_spec.attn_head_specs,
         "free_params": free_params,
         "total_params": total_params,
         "teacher_val_baseline": teacher_val_metrics,

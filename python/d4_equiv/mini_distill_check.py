@@ -327,6 +327,56 @@ def build_condition_model(
         d4.base_model.use_flex_attention = False
         return d4, info
 
+    if cond_name == "inherit_Q4mixed_t8m4f16_q4r8":
+        (
+            pi_trunk,
+            pi_mids,
+            pi_ffns,
+            pi_heads,
+            pi_qk_pairs,
+            pi_v_in_heads,
+            head_specs,
+            align_summary,
+        ) = collect_alignment_stats_and_perms(
+            orig_model, align_bin, align_glob, n_reg8_trunk=8, n_reg8_mid=4, n_reg8_ffn=16, head_mode="Quot4_mixed"
+        )
+        # Upgrade the two A1 heads (indices 4 and 5) per layer from A1 to A1_q4r8
+        for bi in range(10):
+            for ai in range(2):
+                sub = orig_model.blocks[bi].blockstack[2 * ai]
+                assert isinstance(sub, TransformerAttentionBlock)
+                rf = sub.rope_freqs.detach()
+                ph = pi_heads[bi][ai]
+                pi_qk_pairs[bi][ai][4] = align_rope_pairs_q4r8(rf[ph[4]])
+                pi_qk_pairs[bi][ai][5] = align_rope_pairs_q4r8(rf[ph[5]])
+                idx_a = 2 * bi + ai
+                head_specs[idx_a] = [head_specs[idx_a][0], "A1_q4r8", "A1_q4r8"]
+
+        aligned_std = permute_standard_model(
+            orig_model, pi_trunk, pi_mids, pi_ffns, pi_heads, pi_qk_pairs, pi_v_in_heads
+        )
+        aligned_std.use_flex_attention = False
+        with torch.no_grad():
+            o1 = orig_model(val_bin_probe, val_glob_probe)[0]
+            o2 = aligned_std(val_bin_probe, val_glob_probe)[0]
+            perm_diff = max(float((a - b).abs().max().item()) for a, b in zip(o1, o2))
+        assert perm_diff < 1e-4, f"perm_diff too large: {perm_diff}"
+        info["perm_sanity_maxdiff"] = perm_diff
+        info["attn_head_specs"] = head_specs
+        info["align_summary"] = align_summary
+
+        arch = D4ArchSpec.make_tf2_b10c384(
+            n_reg8_trunk=8,
+            n_reg8_mid=4,
+            n_reg8_ffn=16,
+            attn_head_specs=head_specs,
+            quot4_v_a1_channels=16,
+            a1_head_v_a1_channels=16,
+        )
+        d4 = D4EquivariantKataGoModel(orig_model.config, arch, pos_len=19, base_model=aligned_std)
+        d4.base_model.use_flex_attention = False
+        return d4, info
+
     raise ValueError(f"Unknown condition {cond_name!r}")
 
 

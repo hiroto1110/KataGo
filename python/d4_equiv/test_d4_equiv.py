@@ -235,6 +235,37 @@ def test_bin_gz_reverse_loader_exists_and_valid() -> None:
         assert torch.isfinite(t).all()
 
 
+def _assert_native_adjoint_and_step(d4_model: D4EquivariantKataGoModel, x_sp: torch.Tensor, x_gl: torch.Tensor) -> None:
+    """Verify native adjoint pullback matches functional_call within 1e-5 and preserves D4 equivariance."""
+    d4_model.train()
+    params = d4_model.all_trainable_parameters()
+    for p in params:
+        p.grad = None
+    out_fc = d4_model(x_sp, x_gl)[0]
+    loss_fc = sum(t.square().mean() for t in out_fc)
+    loss_fc.backward()
+    grads_fc = [p.grad.detach().clone() for p in params]
+
+    for p in params:
+        p.grad = None
+    d4_model.set_native_grad_flags(train_constrained=True, train_unconstrained=True)
+    d4_model.sync_into_base_model()
+    out_nat = d4_model.base_model(x_sp, x_gl)[0]
+    loss_nat = sum(t.square().mean() for t in out_nat)
+    loss_nat.backward()
+    d4_model.pull_grads_from_base_model(zero_base_grads=True)
+
+    for p, g_fc in zip(params, grads_fc):
+        assert p.grad is not None
+        diff = float((p.grad - g_fc).abs().max().item())
+        assert diff < 1e-5, f"Native adjoint grad diff too large: {diff}"
+
+    opt = torch.optim.AdamW(params, lr=1e-3)
+    opt.step()
+    d4_model.sync_into_base_model()
+    _assert_model_d4_equivariant(d4_model.base_model, board_size=19, tol=1e-4)
+
+
 def test_native_adjoint_matches_functional_call() -> None:
     torch.manual_seed(77)
     cfg = dict(modelconfigs.config_of_name["b10c384h6nbttflrs-fson-silu-rsnh"])
@@ -256,39 +287,7 @@ def test_native_adjoint_matches_functional_call() -> None:
     x_sp[:, 0] = 1.0
     x_sp[:, 1] = (torch.rand(2, 19, 19) > 0.7).float()
     x_gl = torch.randn(2, 19) * 0.2
-
-    # Path 1: functional_call backward
-    d4_model.train()
-    params = d4_model.all_trainable_parameters()
-    for p in params:
-        p.grad = None
-    out_fc = d4_model(x_sp, x_gl)[0]
-    loss_fc = sum(t.square().mean() for t in out_fc)
-    loss_fc.backward()
-    grads_fc = [p.grad.detach().clone() for p in params]
-
-    # Path 2: native sync -> base_model backward -> pull_grads_from_base_model
-    for p in params:
-        p.grad = None
-    d4_model.set_native_grad_flags(train_constrained=True, train_unconstrained=True)
-    d4_model.sync_into_base_model()
-    out_nat = d4_model.base_model(x_sp, x_gl)[0]
-    loss_nat = sum(t.square().mean() for t in out_nat)
-    loss_nat.backward()
-    d4_model.pull_grads_from_base_model(zero_base_grads=True)
-
-    max_grad_diff = 0.0
-    for p, g_fc in zip(params, grads_fc):
-        assert p.grad is not None
-        diff = float((p.grad - g_fc).abs().max().item())
-        max_grad_diff = max(max_grad_diff, diff)
-        assert diff < 1e-5, f"Native adjoint grad diff too large: {diff}"
-
-    # Verify optimizer step + sync preserves D4 equivariance
-    opt = torch.optim.AdamW(params, lr=1e-3)
-    opt.step()
-    d4_model.sync_into_base_model()
-    _assert_model_d4_equivariant(d4_model.base_model, board_size=19, tol=1e-4)
+    _assert_native_adjoint_and_step(d4_model, x_sp, x_gl)
 
 
 def test_chunked_teacher_targets_exact() -> None:
@@ -318,3 +317,51 @@ def test_chunked_teacher_targets_exact() -> None:
     for a, b, c in zip(t_c1, t_c4, t_c8):
         assert (a - b).abs().max().item() < 1e-5
         assert (a - c).abs().max().item() < 1e-5
+
+
+def test_q4mixed_t8m4f16_q4r8_equivariance_and_adjoint() -> None:
+    torch.manual_seed(108)
+    cfg = dict(modelconfigs.config_of_name["b10c384h6nbttflrs-fson-silu-rsnh"])
+    arch = D4ArchSpec.make_tf2_b10c384(
+        n_reg8_trunk=8,
+        n_reg8_mid=4,
+        n_reg8_ffn=16,
+        attn_head_specs=[
+            ["Quot4_axis" if i % 2 == 0 else "Quot4_diag", "A1_q4r8", "A1_q4r8"] for i in range(20)
+        ],
+        quot4_v_a1_channels=16,
+        a1_head_v_a1_channels=16,
+    )
+    d4_model = D4EquivariantKataGoModel(cfg, arch, pos_len=19)
+    d4_model.base_model.use_flex_attention = False
+    assert d4_model.count_equiv_and_total_params() == (5854973, 10580725)
+
+    with torch.no_grad():
+        for p in d4_model.all_trainable_parameters():
+            if p.numel() > 0:
+                p.add_(torch.randn_like(p) * 0.05)
+
+    x_sp = torch.zeros(4, 22, 19, 19)
+    x_sp[:, 0] = 1.0
+    x_sp[:, 1] = (torch.rand(4, 19, 19) > 0.7).float()
+    x_gl = torch.randn(4, 19) * 0.2
+
+    _assert_model_d4_equivariant(d4_model, board_size=19, tol=1e-4)
+    _assert_native_adjoint_and_step(d4_model, x_sp[:2], x_gl[:2])
+
+    if os.path.exists(BIN_GZ_PATH):
+        from d4_equiv.mini_distill_check import build_condition_model
+
+        orig_model, _ = load_transformer_from_bin_gz(BIN_GZ_PATH, device="cpu")
+        orig_model.use_flex_attention = False
+        built, info = build_condition_model(
+            "inherit_Q4mixed_t8m4f16_q4r8",
+            orig_model,
+            x_sp[:4],
+            x_gl[:4],
+            x_sp[:2],
+            x_gl[:2],
+        )
+        assert float(info["perm_sanity_maxdiff"]) < 1e-4
+        assert built.count_equiv_and_total_params() == (5854973, 10580725)
+        _assert_model_d4_equivariant(built, board_size=19, tol=1e-4)
